@@ -25,38 +25,56 @@ const {
 } = require('./src/shared/accounts');
 
 
-// Migration: Handle old encrypted config files from v1.7.0 and earlier
-// Must happen BEFORE creating Store instance to prevent parse errors
 const fs = require('fs');
 const os = require('os');
+const { prepareConfig, commitConfig, parseConfig } = require('./src/main/config-recovery');
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+
+class WidgetStore extends Store {
+  // Conf routes both dotted-key updates and whole-account transactions through _write.
+  _write(value) {
+    commitConfig(this.path, JSON.stringify(value, null, '\t'));
+  }
+}
 
 // Use Electron's actual user-data location, including isolated integration profiles.
 const configPath = path.join(app.getPath('userData'), 'config.json');
 
-try {
-  if (fs.existsSync(configPath)) {
-    const rawData = fs.readFileSync(configPath, 'utf-8');
-    // Check if file looks encrypted (contains non-JSON garbage or doesn't start with {)
-    if (rawData.includes('\u0000') || !rawData.trim().startsWith('{')) {
-      console.log('[Migration] Detected old encrypted config from v1.7.0, deleting for fresh start');
-      fs.unlinkSync(configPath);
-    }
-  }
-} catch (err) {
-  console.error('[Migration] Error checking config file:', err.message);
-  // If we can't read it, try to delete it
-  try {
-    if (fs.existsSync(configPath)) fs.unlinkSync(configPath);
-  } catch {}
+function recoverConfig() {
+  const backup = prepareConfig(configPath);
+  if (backup) console.warn('[Config] Original configuration archived at', backup);
 }
 
-// Non-sensitive settings storage (no encryption needed)
-const store = new Store();
-
-// One-shot cleanup: drop the legacy Anthropic API key (removed in v1.15).
-// Safe no-op when the keys are absent.
-store.delete('apiKey');
-store.delete('apiKey_encrypted');
+let store;
+try {
+  recoverConfig();
+  store = new WidgetStore({
+    configFileMode: 0o600,
+    deserialize(raw) {
+      try {
+        return parseConfig(raw);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        recoverConfig();
+        return parseConfig(fs.readFileSync(configPath, 'utf8'));
+      }
+    },
+  });
+  if (store.has('apiKey') || store.has('apiKey_encrypted')) {
+    const config = store.store;
+    delete config.apiKey;
+    delete config.apiKey_encrypted;
+    store.store = config;
+  }
+} catch (err) {
+  dialog.showErrorBox(t('noUsage.errorTitle'), t('cli.error.prefix', { message: configPath + '\n' + (err.code || err.name) }));
+  app.exit(1);
+  return;
+}
 
 // Debug mode: set DEBUG_LOG=1 env var or pass --debug flag to see verbose logs.
 // Regular users will only see critical errors in the console.
@@ -665,40 +683,38 @@ ipcMain.handle('get-settings', () => {
 });
 
 ipcMain.handle('save-settings', (event, settings) => {
-  store.set('settings.autoStart', settings.autoStart);
-  store.set('settings.alwaysOnTop', settings.alwaysOnTop);
-  store.set('settings.theme', settings.theme);
-  if (settings.themeStyle) store.set('settings.themeStyle', settings.themeStyle);
-  if (settings.trayStyle) store.set('settings.trayStyle', settings.trayStyle);
-  store.set('settings.trayShowLogo', !!settings.trayShowLogo);
+  const accountId = accountStore.active()?.id;
+  const config = store.store;
+  const next = { ...config.settings };
+  for (const key of [
+    'autoStart', 'alwaysOnTop', 'theme', 'warnThreshold', 'dangerThreshold', 'timeFormat',
+    'weeklyDateFormat', 'usageAlerts', 'compactMode', 'refreshInterval', 'graphVisible',
+    'expandedOpen', 'historyVisible',
+  ]) {
+    if (key in settings) next[key] = settings[key];
+  }
+  for (const key of ['themeStyle', 'trayStyle', 'language']) {
+    if (settings[key]) next[key] = settings[key];
+  }
+  next.trayShowLogo = !!settings.trayShowLogo;
+  next.hideFromTaskbar = !!settings.hideFromTaskbar;
+  next.headlessMode = !!settings.headlessMode;
+  next.codexQuotaDisplay = settings.codexQuotaDisplay === 'remaining' ? 'remaining' : 'used';
   if (Number.isFinite(settings.trayMascotInterval)) {
-    const sec = Math.max(1, Math.min(60, Math.round(settings.trayMascotInterval)));
-    store.set('settings.trayMascotInterval', sec);
+    next.trayMascotInterval = Math.max(1, Math.min(60, Math.round(settings.trayMascotInterval)));
   }
   if (Number.isFinite(settings.trayMascotGap)) {
-    const gap = Math.max(0, Math.min(600, Math.round(settings.trayMascotGap)));
-    store.set('settings.trayMascotGap', gap);
+    next.trayMascotGap = Math.max(0, Math.min(600, Math.round(settings.trayMascotGap)));
   }
-  store.set('settings.warnThreshold', settings.warnThreshold);
-  store.set('settings.dangerThreshold', settings.dangerThreshold);
-  store.set('settings.timeFormat', settings.timeFormat);
-  store.set('settings.weeklyDateFormat', settings.weeklyDateFormat);
-  store.set('settings.codexQuotaDisplay', settings.codexQuotaDisplay === 'remaining' ? 'remaining' : 'used');
-  store.set('settings.usageAlerts', settings.usageAlerts);
-  store.set('settings.compactMode', settings.compactMode);
-  store.set('settings.refreshInterval', settings.refreshInterval);
-  store.set('settings.graphVisible', settings.graphVisible);
-  store.set('settings.expandedOpen', settings.expandedOpen);
-  store.set('settings.historyVisible', settings.historyVisible);
-  const accountId = accountStore.active()?.id;
-  if (accountId) store.set('historyPolicies', { ...store.get('historyPolicies', {}), [accountId]: { enabled: !!settings.autoPrune, days: Math.max(1, Math.floor(settings.autoPruneDays || 30)) } });
-  store.set('settings.hideFromTaskbar', !!settings.hideFromTaskbar);
-  store.set('settings.headlessMode', !!settings.headlessMode);
-  if (settings.language) store.set('settings.language', settings.language);
+  if (accountId) {
+    const policy = { enabled: !!settings.autoPrune, days: Math.max(1, Math.floor(settings.autoPruneDays || 30)) };
+    config.historyPolicies = { ...config.historyPolicies, [accountId]: policy };
+  }
+  config.settings = next;
+  config.usageHistory = applyHistoryPolicies(config.usageHistory || [], config.historyPolicies || {});
+  store.store = config;
   applyTaskbarVisibility();
   applyNativeAppearance();
-
-  applyAutoPrune();
 
   // openAtLogin is not supported on Linux — Electron silently ignores it.
   // Skip the call entirely to avoid misleading behaviour.
@@ -1014,10 +1030,4 @@ app.on('window-all-closed', () => {
 
 app.on('activate', showMainWindow);
 
-// Prevent multiple instances
-const gotTheLock = app.requestSingleInstanceLock();
-if (!gotTheLock) {
-  app.quit();
-} else {
-  app.on('second-instance', showMainWindow);
-}
+app.on('second-instance', showMainWindow);

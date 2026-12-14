@@ -14,6 +14,13 @@ Newest releases at the top. Format inspired by [Keep a Changelog](https://keepac
 ### Fixed
 ### Security
 
+## [1.18.1-gtrows.1] - 2026-12-14
+
+### Fixed
+- Verify and flush configuration writes before replacing the active file. Save settings and history retention changes together.
+- Restore missing, truncated or malformed configuration from a local recovery copy and archive damaged data before replacement.
+- Recover older usage history with stray characters after a numeric quota value when the affected field can be isolated.
+
 ## [1.18.0-gtrows.1] - 2026-11-25
 
 ### Added
