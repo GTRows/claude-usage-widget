@@ -45,6 +45,11 @@ ipcMain.handle = (channel, handler) => registerHandler(channel, channel === 'set
   : handler);
 require(path.join(root, 'src/main/release-check')).checkLatestRelease = async () => ({ ok: true, hasUpdate: false });
 const updateFlow = process.env.WIDGET_UPDATE_FLOW === '1' ? require('./update-ui.cjs').prepare(root) : null;
+const configFile = path.join(dataDir, 'config.json');
+if (process.env.WIDGET_COMPACT_START === '1') {
+  fs.copyFileSync(configFile, configFile + '.recovery');
+  fs.writeFileSync(configFile, '{"accounts":[');
+}
 require(path.join(root, 'main.js'));
 ipcMain.handle = registerHandler;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -83,6 +88,21 @@ app.whenReady().then(async () => {
     await waitFor(async () => await js('document.getElementById("sessionPercentage")?.textContent === "38%"'), 'initial usage');
     if (process.env.WIDGET_COMPACT_START === '1') {
       await delay(350);
+      assert.deepEqual(fs.readFileSync(configFile + '.recovery'), fs.readFileSync(configFile));
+      const archived = fs.readdirSync(dataDir).find(name => name.endsWith('.bak'));
+      assert.equal(fs.readFileSync(path.join(dataDir, archived), 'utf8'), '{"accounts":[');
+      const rename = fs.renameSync;
+      let saves = 0;
+      fs.renameSync = (from, to) => {
+        if (to === configFile) saves++;
+        return rename(from, to);
+      };
+      try {
+        await js('window.electronAPI.getSettings().then(settings => window.electronAPI.saveSettings(settings))');
+        assert.equal(saves, 1, 'Settings should commit once');
+      } finally {
+        fs.renameSync = rename;
+      }
       assert.equal(win.getContentSize()[0], 320);
       assert(win.getContentSize()[1] <= Math.floor(screen.getDisplayMatching(win.getBounds()).workArea.height * 70 / 100));
       assert.equal(await js(`(() => {
